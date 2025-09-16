@@ -12,11 +12,17 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.AnnotatedString
+import android.content.Intent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -51,16 +57,20 @@ fun WechselkursRechnerUI(modifier: Modifier = Modifier) {
     var betrag by remember { mutableStateOf("") }
     var quellWaehrung by remember { mutableStateOf("EUR") }
     var zielWaehrung by remember { mutableStateOf("USD") }
-    var wechselkurs by remember { mutableStateOf<Double?>(null) }
+    var rateInfo by remember { mutableStateOf<RateInfo?>(null) }
     var ergebnis by remember { mutableStateOf("") }
     var isLoading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val history = remember { mutableStateListOf<Conversion>() }
+    val favorites = remember { mutableStateListOf<String>() }
 
     val waehrungen = listOf("EUR", "USD", "GBP", "CHF", "JPY", "CZK")
 
     val focusManager = LocalFocusManager.current
+    val haptic = LocalHapticFeedback.current
+    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
 
     Column(
         modifier = modifier
@@ -71,7 +81,7 @@ fun WechselkursRechnerUI(modifier: Modifier = Modifier) {
         Text("Wechselkursrechner", style = MaterialTheme.typography.headlineMedium)
         OutlinedTextField(
             value = betrag,
-            onValueChange = { betrag = it.filter { c -> c.isDigit() || c == '.' || c == ',' } },
+            onValueChange = { betrag = sanitizeAmountInput(it) },
             label = { Text("Betrag") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
@@ -91,34 +101,34 @@ fun WechselkursRechnerUI(modifier: Modifier = Modifier) {
                 label = "Von",
                 selected = quellWaehrung,
                 options = waehrungen,
+                favorites = favorites,
                 onSelected = { quellWaehrung = it },
                 modifier = Modifier.weight(1f)
             )
-
             OutlinedButton(
                 onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     val tmp = quellWaehrung
                     quellWaehrung = zielWaehrung
                     zielWaehrung = tmp
                     ergebnis = ""
-                    wechselkurs = null
+                    rateInfo = null
                     if (betrag.isNotBlank() && !isLoading) {
                         error = null
                         isLoading = true
                         scope.launch {
                             try {
-                                val rate = withContext(Dispatchers.IO) {
+                                val info = withContext(Dispatchers.IO) {
                                     fetchWechselkurs(quellWaehrung, zielWaehrung)
                                 }
-                                wechselkurs = rate
+                                rateInfo = info
                                 val betragDouble = betrag.replace(",", ".").toDoubleOrNull()
                                 if (betragDouble != null) {
-                                    val zielBetrag = betragDouble * rate
+                                    val zielBetrag = betragDouble * info.rate
                                     val betragFmt = formatCurrency(betragDouble, quellWaehrung)
                                     val zielFmt = formatCurrency(zielBetrag, zielWaehrung)
                                     ergebnis = "$betragFmt → $zielFmt"
-                                    // add to history (max 5)
-                                    history.add(0, Conversion(System.currentTimeMillis(), quellWaehrung, zielWaehrung, betragDouble, rate, zielBetrag))
+                                    history.add(0, Conversion(System.currentTimeMillis(), quellWaehrung, zielWaehrung, betragDouble, info.rate, zielBetrag))
                                     while (history.size > 5) history.removeAt(history.lastIndex)
                                 } else {
                                     error = "Ungültiger Betrag"
@@ -132,38 +142,38 @@ fun WechselkursRechnerUI(modifier: Modifier = Modifier) {
                     }
                 },
                 enabled = !isLoading
-            ) {
-                Text("⇄")
-            }
+            ) { Text("⇄") }
 
             DropdownMenuBox(
                 label = "Nach",
                 selected = zielWaehrung,
                 options = waehrungen,
+                favorites = favorites,
                 onSelected = { zielWaehrung = it },
                 modifier = Modifier.weight(1f)
             )
         }
         Button(
             onClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                 error = null
                 isLoading = true
                 ergebnis = ""
-                wechselkurs = null
+                rateInfo = null
                 scope.launch {
                     try {
-                        val rate = withContext(Dispatchers.IO) {
+                        val info = withContext(Dispatchers.IO) {
                             fetchWechselkurs(quellWaehrung, zielWaehrung)
                         }
-                        wechselkurs = rate
+                        rateInfo = info
                         val betragDouble = betrag.replace(",", ".").toDoubleOrNull()
                         if (betragDouble != null) {
-                            val zielBetrag = betragDouble * rate
+                            val zielBetrag = betragDouble * info.rate
                             val betragFmt = formatCurrency(betragDouble, quellWaehrung)
                             val zielFmt = formatCurrency(zielBetrag, zielWaehrung)
                             ergebnis = "$betragFmt → $zielFmt"
                             // add to history (max 5)
-                            history.add(0, Conversion(System.currentTimeMillis(), quellWaehrung, zielWaehrung, betragDouble, rate, zielBetrag))
+                            history.add(0, Conversion(System.currentTimeMillis(), quellWaehrung, zielWaehrung, betragDouble, info.rate, zielBetrag))
                             while (history.size > 5) history.removeAt(history.lastIndex)
                         } else {
                             error = "Ungültiger Betrag"
@@ -185,11 +195,28 @@ fun WechselkursRechnerUI(modifier: Modifier = Modifier) {
                 Text("Kurs abrufen")
             }
         }
-        if (wechselkurs != null && ergebnis.isNotBlank()) {
+        if (rateInfo != null && ergebnis.isNotBlank()) {
             ResultCard(
                 title = "Ergebnis",
                 result = ergebnis,
-                subtitle = "Kurs: 1 $quellWaehrung = ${formatCurrency(wechselkurs!!, zielWaehrung)}"
+                subtitle = "Kurs: 1 $quellWaehrung = ${formatCurrency(rateInfo!!.rate, zielWaehrung)}",
+                footer = listOfNotNull(
+                    rateInfo!!.date?.let { "Stand: $it" },
+                    "Quelle: ${rateInfo!!.provider}"
+                ).joinToString("  •  "),
+                onCopy = {
+                    val text = "${ergebnis} (Kurs: 1 $quellWaehrung = ${formatCurrency(rateInfo!!.rate, zielWaehrung)}; ${rateInfo!!.provider}${rateInfo!!.date?.let { ", $it" } ?: ""})"
+                    clipboard.setText(AnnotatedString(text))
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                },
+                onShare = {
+                    val text = "${ergebnis}\nKurs: 1 $quellWaehrung = ${formatCurrency(rateInfo!!.rate, zielWaehrung)}\nQuelle: ${rateInfo!!.provider}${rateInfo!!.date?.let { " ($it)" } ?: ""}"
+                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_TEXT, text)
+                    }
+                    context.startActivity(Intent.createChooser(sendIntent, "Ergebnis teilen"))
+                }
             )
         }
         if (history.isNotEmpty()) {
@@ -259,8 +286,10 @@ private fun httpGet(urlStr: String, connectTimeoutMs: Int = 8000, readTimeoutMs:
     }
 }
 
-private fun fetchWechselkurs(from: String, to: String): Double {
-    if (from.equals(to, ignoreCase = true)) return 1.0
+data class RateInfo(val rate: Double, val date: String?, val provider: String)
+
+private fun fetchWechselkurs(from: String, to: String): RateInfo {
+    if (from.equals(to, ignoreCase = true)) return RateInfo(1.0, null, "lokal")
 
     // 1) Versuch: exchangerate.host
     try {
@@ -270,13 +299,13 @@ private fun fetchWechselkurs(from: String, to: String): Double {
         if (success) {
             val info = json.optJSONObject("info")
             if (info != null && info.has("rate")) {
-                return info.getDouble("rate")
+                return RateInfo(info.getDouble("rate"), json.optString("date", null), "exchangerate.host")
             }
             // Alternativ: result / amount
             val result = json.optDouble("result", Double.NaN)
             val amount = json.optJSONObject("query")?.optDouble("amount", 1.0) ?: 1.0
             if (!result.isNaN() && amount != 0.0) {
-                return result / amount
+                return RateInfo(result / amount, json.optString("date", null), "exchangerate.host")
             }
         } else {
             val errMsg = json.optJSONObject("error")?.optString("type")
@@ -291,23 +320,66 @@ private fun fetchWechselkurs(from: String, to: String): Double {
     val json2 = JSONObject(resp2)
     val rates = json2.optJSONObject("rates")
     if (rates != null && rates.has(to)) {
-        return rates.getDouble(to)
+        return RateInfo(rates.getDouble(to), json2.optString("date", null), "frankfurter.app")
     }
 
     throw IllegalStateException("Kein Wechselkurs gefunden für ${from}->${to}.")
 }
 
+private fun sanitizeAmountInput(raw: String): String {
+    if (raw.isEmpty()) return ""
+    // unify decimal separator to '.' for internal representation
+    var s = raw.replace(',', '.')
+    // allow only digits and one '.'
+    val sb = StringBuilder()
+    var dotSeen = false
+    for (ch in s) {
+        if (ch.isDigit()) {
+            sb.append(ch)
+        } else if (ch == '.') {
+            if (!dotSeen) {
+                sb.append(ch)
+                dotSeen = true
+            }
+        }
+    }
+    s = sb.toString()
+    // strip leading zeros except when like "0." or "0"
+    s = s.trimStart('0')
+    if (s.startsWith('.')) s = "0$s"
+    if (s.isEmpty()) s = "0"
+    // optional: limit to 2 decimals
+    val dotIdx = s.indexOf('.')
+    if (dotIdx >= 0 && s.length > dotIdx + 3) {
+        s = s.substring(0, dotIdx + 3)
+    }
+    return s
+}
+
 @Composable
-fun DropdownMenuBox(label: String, selected: String, options: List<String>, onSelected: (String) -> Unit, modifier: Modifier = Modifier) {
+fun DropdownMenuBox(
+    label: String,
+    selected: String,
+    options: List<String>,
+    onSelected: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    favorites: List<String> = emptyList()
+) {
     var expanded by remember { mutableStateOf(false) }
+    val displayOptions = remember(options, favorites) {
+        val favSet = favorites.toSet()
+        val favs = options.filter { it in favSet }
+        val rest = options.filter { it !in favSet }
+        favs + rest
+    }
     Box(modifier = modifier) {
         OutlinedButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth()) {
             Text("$label: $selected")
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            options.forEach { option ->
+            displayOptions.forEach { option ->
                 DropdownMenuItem(
-                    text = { Text(option) },
+                    text = { Text(if (favorites.contains(option)) "★ $option" else option) },
                     onClick = {
                         onSelected(option)
                         expanded = false
@@ -319,12 +391,32 @@ fun DropdownMenuBox(label: String, selected: String, options: List<String>, onSe
 }
 
 @Composable
-private fun ResultCard(title: String, result: String, subtitle: String) {
+private fun ResultCard(
+    title: String,
+    result: String,
+    subtitle: String,
+    footer: String? = null,
+    onCopy: (() -> Unit)? = null,
+    onShare: (() -> Unit)? = null
+) {
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(title, style = MaterialTheme.typography.titleMedium)
             Text(result, style = MaterialTheme.typography.headlineSmall)
             Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (!footer.isNullOrBlank()) {
+                Text(footer, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (onCopy != null || onShare != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (onCopy != null) {
+                        TextButton(onClick = onCopy) { Text("Kopieren") }
+                    }
+                    if (onShare != null) {
+                        TextButton(onClick = onShare) { Text("Teilen") }
+                    }
+                }
+            }
         }
     }
 }
